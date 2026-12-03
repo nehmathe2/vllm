@@ -115,15 +115,93 @@ def _latent_up_proj_finish_kernel(
     tl.store(out_ptrs, out.to(out_ptr.dtype.element_ty), mask=mask_n)
 
 
+# ---------------------------------------------------------------------------
+# Prefill: the GEMM stays on hipBLASLt, which beats a full-K Triton tile here;
+# the RMSNorm feeding it is a one-pass Triton row kernel (faster than the AITER
+# norm at these sizes) that writes the normalized latent with a row stride
+# padded off the 512 B multiple (K = 3584 -> 7168 B), which hipBLASLt reads
+# about 1 us faster.
+# ---------------------------------------------------------------------------
+
+# Smallest batch that takes the Triton norm on the large-batch path.
+PREFILL_MIN_TOKENS = 1024
+# Extra elements per row of the normalized latent buffer.
+PREFILL_ROW_PAD = 128
+
+
+@triton.jit
+def _latent_rms_norm_kernel(
+    latent_ptr,  # [M, K]
+    norm_w_ptr,  # [K]
+    y_ptr,  # [M, K] view with a padded row stride
+    eps,
+    stride_lm,
+    stride_ym,
+    K: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """y[m] = bf16(x[m] * inv_rms(x[m]) * w), one row per program."""
+    row = tl.program_id(0).to(tl.int64)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_k = offs_k < K
+    x = tl.load(latent_ptr + row * stride_lm + offs_k, mask=mask_k, other=0.0).to(
+        tl.float32
+    )
+    nw = tl.load(norm_w_ptr + offs_k, mask=mask_k, other=0.0).to(tl.float32)
+    inv_rms = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / K + eps)
+    tl.store(
+        y_ptr + row * stride_ym + offs_k,
+        (x * inv_rms * nw).to(y_ptr.dtype.element_ty),
+        mask=mask_k,
+    )
+
+
+def _prefill_norm_supported(latent: torch.Tensor, norm_weight: torch.Tensor) -> bool:
+    if latent.dim() != 2:
+        return False
+    M, K = latent.shape
+    return (
+        M >= PREFILL_MIN_TOKENS
+        and latent.dtype == torch.bfloat16
+        and latent.stride(-1) == 1
+        and norm_weight.is_contiguous()
+        and tuple(norm_weight.shape) == (K,)
+        and K <= 8192
+    )
+
+
+def _latent_rms_norm_prefill(
+    latent: torch.Tensor, norm_weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    M, K = latent.shape
+    y = torch.empty((M, K + PREFILL_ROW_PAD), dtype=latent.dtype, device=latent.device)[
+        :, :K
+    ]
+    _latent_rms_norm_kernel[(M,)](
+        latent,
+        norm_weight,
+        y,
+        eps,
+        latent.stride(0),
+        y.stride(0),
+        K=K,
+        BLOCK_K=triton.next_power_of_2(K),
+        num_warps=4,
+    )
+    return y
+
+
 def _launch_config(num_tokens: int) -> tuple[int, int, int, int, int, int]:
     """(BLOCK_M, BLOCK_N, SPLIT_K, BLOCK_K, num_warps, num_stages) of the
     partial GEMM, tuned for an N = 896, K = 3584 shard on gfx950."""
     block_m = min(max(16, triton.next_power_of_2(num_tokens)), 64)
     if num_tokens <= 16:
         return block_m, 32, 14, 256, 2, 1
-    if num_tokens <= 128:
+    if num_tokens <= 64:
         return block_m, 32, 7, 128, 4, 3
-    return block_m, 32, 4, 128, 4, 2
+    # 65-192 rows: eight K chunks of seven 64-wide steps. Fewer chunks starve
+    # the GPU; more cost the finish kernel more than they save.
+    return block_m, 32, 8, 64, 4, 2
 
 
 def latent_norm_up_proj_supported(
@@ -220,6 +298,9 @@ def _latent_norm_up_proj_impl(
     out = shared_output.narrow(-1, shard_start, up_weight.shape[0])
     if latent_norm_up_proj_supported(latent, norm_weight, up_weight, out):
         latent_norm_up_proj_triton(latent, norm_weight, eps, up_weight, out)
+        return
+    if _prefill_norm_supported(latent, norm_weight):
+        out.addmm_(_latent_rms_norm_prefill(latent, norm_weight, eps), up_weight.t())
         return
     out.addmm_(ir.ops.rms_norm(latent, norm_weight, eps), up_weight.t())
 
