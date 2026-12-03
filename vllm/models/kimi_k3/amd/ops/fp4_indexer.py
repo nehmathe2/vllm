@@ -408,6 +408,14 @@ def score_paged(
     q_payload, q_scales = (
         quantized if quantized is not None else quantize_queries(query)
     )
+    # Decode tiles of 6 rows (max_query_len 5-6): AITER picks 6 rows a wave
+    # because max_seq_len (the table width, 131072) says walks are long, but
+    # the real per-wave walks here are short (tens of steps over 2048 waves),
+    # where 3 rows a wave (2 row groups, same 256 x 8-wave grid, plain loads)
+    # run ~5% faster end to end (decode m80-m240, 32 heads, bit-identical
+    # logits). One depth-2 walk only: the default deep+shallow pair compiles
+    # both walks (more VGPRs) and the deep one is never taken on these walks.
+    tile_rows = 6 if 4 < max_query_len <= 6 else None
     plan = make_fp4_mqa_plan(
         num_seqs=query_starts.numel() - 1,
         max_qlen=max_query_len,
@@ -415,6 +423,8 @@ def score_paged(
         heads=query.shape[1],
         page_size=64,
         max_seq_len=width,
+        rows_per_wave=3 if tile_rows == 6 else None,
+        depth=2 if tile_rows == 6 else None,
     )
     return flydsl_pa_mqa_logits_fp4_rowgroup(
         plan,
