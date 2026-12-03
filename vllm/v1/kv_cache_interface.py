@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, fields, replace
@@ -1190,6 +1191,30 @@ def get_mamba_prefill_checkpoint_position(
     return max(checkpoint_position, 0)
 
 
+# A final prefill chunk that starts mid-block may export its checkpoint into
+# its initial-state column. That column then holds a private block: the CoW copy
+# of a partial prefix hit (new request) or the request's previous running block,
+# whose state the align pre-copy has already moved to the new running column
+# before the forward writes the checkpoint. Without it, such a chunk (a suffix
+# crossing one mamba block boundary) is split at that boundary and again at the
+# prompt's hash tail. A block-aligned start keeps the strict rule: its initial
+# column is a cached full-block state other requests may hold. Scheduler,
+# MambaManager and the worker all call this function, so they stay in lockstep.
+MAMBA_MIDBLOCK_CHECKPOINT = os.environ.get(
+    "VLLM_MAMBA_DISABLE_MIDBLOCK_CHECKPOINT", ""
+).strip().lower() not in ("1", "true", "yes")
+
+
+def log_mamba_midblock_checkpoint(where: str) -> None:
+    logger.info_once(
+        "Mamba align mid-block prefill checkpoint (%s): %s "
+        "(VLLM_MAMBA_DISABLE_MIDBLOCK_CHECKPOINT=%s).",
+        where,
+        "enabled" if MAMBA_MIDBLOCK_CHECKPOINT else "disabled",
+        os.environ.get("VLLM_MAMBA_DISABLE_MIDBLOCK_CHECKPOINT", ""),
+    )
+
+
 def is_mamba_prefill_checkpoint_valid(
     query_start: int,
     query_end: int,
@@ -1207,7 +1232,14 @@ def is_mamba_prefill_checkpoint_valid(
     checkpoint_col = cdiv(query_end, mamba_block_size) - 2
     return (
         query_start % hash_block_size == 0
-        and checkpoint_col > initial_state_col
+        and (
+            checkpoint_col > initial_state_col
+            or (
+                MAMBA_MIDBLOCK_CHECKPOINT
+                and checkpoint_col == initial_state_col
+                and query_start % mamba_block_size != 0
+            )
+        )
         and query_start + hash_block_size <= checkpoint_position
         and query_start < checkpoint_position < query_end
         and (checkpoint_position - query_start) % checkpoint_alignment == 0

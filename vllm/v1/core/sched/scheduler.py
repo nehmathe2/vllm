@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
@@ -26,7 +27,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1 import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
-import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
@@ -62,6 +62,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     get_mamba_prefill_checkpoint_position,
     is_mamba_prefill_checkpoint_valid,
+    log_mamba_midblock_checkpoint,
 )
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import (
@@ -486,6 +487,16 @@ class Scheduler(SchedulerInterface):
             self.mamba_partial_cache_hit
             and self.kv_cache_manager.mamba_shared_prefix_checkpoint
         )
+        # Align-mode prefill stops by reason, counted once per (request, chunk
+        # start) and logged every 60 s, so the extra prefill steps they cost are
+        # measurable on an untraced run.
+        self._mamba_split_counts: defaultdict[str, int] = defaultdict(int)
+        self._mamba_split_last_start: dict[str, int] = {}
+        self._mamba_split_log_time = time.monotonic()
+        if self.need_mamba_block_aligned_split and (
+            self.mamba_has_prefill_checkpoint_blocks
+        ):
+            log_mamba_midblock_checkpoint("scheduler")
 
         # Counts of non-empty steps scheduled / processed. update_from_output
         # is called once per scheduled step in FIFO order, so these stay in sync.
@@ -594,6 +605,7 @@ class Scheduler(SchedulerInterface):
             return num_new_tokens
 
         block_size = self.cache_config.block_size
+        requested_end = start + num_new_tokens
         # The last block-aligned position whose state can be cached. With
         # Eagle, FullAttn prunes the last matching block, so back off one
         # block to avoid a Mamba cache miss.
@@ -641,6 +653,16 @@ class Scheduler(SchedulerInterface):
                 checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
             )
         )
+        if (
+            use_internal_checkpoint
+            and cdiv(end, block_size) - 2 == (start - 1) // block_size
+            and not self._mamba_initial_column_private(
+                request, num_external_computed_tokens
+            )
+        ):
+            # Mid-block export into the initial-state column: only when that
+            # column is this step's private CoW of a local partial hit.
+            use_internal_checkpoint = False
         if use_internal_checkpoint:
             last_cache_position = 0
         # Invariant: slot p holds the state after exactly (p + 1) * block_size
@@ -697,8 +719,71 @@ class Scheduler(SchedulerInterface):
             junction_stop if start < junction < end else 0,
         )
         # Stop at the earliest mandatory position strictly inside the chunk.
+        aligned_end = end
         end = min((s for s in stops if start < s < end), default=end)
+        self._count_mamba_split(
+            request, start, requested_end, aligned_end, end, prefill_end, stops
+        )
         return max(end - start, 0)
+
+    def _mamba_initial_column_private(
+        self, request: Request, num_external_computed_tokens: int
+    ) -> bool:
+        """Whether a mid-block checkpoint may go into the initial-state column.
+
+        True only on a request's first Mamba allocation with no external
+        (connector) tokens: its initial column is then the private CoW block of
+        a local partial hit. A running request's column is its previous
+        running block, and a connector load target may already be keyed; both
+        keep the split, which the worker's rule also declines.
+        """
+        if num_external_computed_tokens:
+            return False
+        for manager in self.kv_cache_manager.coordinator.single_type_managers:
+            allocated = getattr(manager, "_allocated_block_reqs", None)
+            if allocated is not None and request.request_id in allocated:
+                return False
+        return True
+
+    _MAMBA_SPLIT_STOP_NAMES = ("block_boundary", "last_cache", "tail", "junction")
+
+    def _count_mamba_split(
+        self,
+        request: Request,
+        start: int,
+        requested_end: int,
+        aligned_end: int,
+        end: int,
+        prefill_end: int,
+        stops: tuple[int, ...],
+    ) -> None:
+        """Count one prefill chunk and, if it was clipped, why.
+
+        ``fit`` marks a clip whose unclipped chunk already reached the prefill
+        end within the budget: a split that only the Mamba stop rule caused.
+        """
+        if self._mamba_split_last_start.get(request.request_id) == start:
+            return
+        self._mamba_split_last_start[request.request_id] = start
+        counts = self._mamba_split_counts
+        counts["chunks"] += 1
+        if start < end < requested_end:
+            if end != aligned_end:
+                reason = self._MAMBA_SPLIT_STOP_NAMES[stops.index(end)]
+            else:
+                reason = "budget_align"
+            counts[reason] += 1
+            if requested_end >= prefill_end:
+                counts["fit"] += 1
+                counts["fit_" + reason] += 1
+                counts["fit_tokens_cut"] += requested_end - end
+        now = time.monotonic()
+        if now - self._mamba_split_log_time >= 60.0:
+            self._mamba_split_log_time = now
+            logger.info(
+                "Mamba align prefill stops (cumulative): %s",
+                ", ".join(f"{k}={v}" for k, v in sorted(counts.items())),
+            )
 
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None
@@ -3136,6 +3221,7 @@ class Scheduler(SchedulerInterface):
         self.encoder_cache_manager.free(request)
         self._pending_encoder_input_ids.pop(request.request_id, None)
         request_id = request.request_id
+        self._mamba_split_last_start.pop(request_id, None)
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:
             self.finished_req_ids_dict[request.client_index].add(request_id)

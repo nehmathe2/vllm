@@ -15,6 +15,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     get_mamba_prefill_checkpoint_position,
     is_mamba_prefill_checkpoint_valid,
+    log_mamba_midblock_checkpoint,
 )
 
 
@@ -109,6 +110,11 @@ class MambaPrefillCheckpointBuilder:
             and speculative_config.use_eagle_block_drop()
             and not vllm_config.num_hash_lookahead_tokens
         )
+        if (
+            vllm_config.cache_config.mamba_cache_mode == "align"
+            and kv_cache_spec.num_prefill_checkpoint_blocks > 0
+        ):
+            log_mamba_midblock_checkpoint("worker")
 
     def build(
         self,
