@@ -327,6 +327,405 @@ def _validate_rocm_aiter_fused_moe_shared_expert_args(
     return has_shared_expert
 
 
+_KIMI_A4W4_SHAPE = (896, 3584, 384, 16)  # experts, hidden, inter, top-k
+
+
+def _kimi_a4w4_prefill_kernels(
+    hidden_states,
+    w1,
+    w2,
+    topk_ids,
+    expert_mask,
+    activation,
+    quant_type,
+    doweight_stage1,
+    a1_scale,
+    a2_scale,
+    num_local_tokens,
+    hidden_pad,
+    intermediate_pad,
+    bias1,
+    bias2,
+    has_shared_expert,
+    q_dtype_a,
+    gate_mode,
+):
+    """GEMM1/GEMM2 kernel choice for Kimi-K3.1 MXFP4 a4w4 prefill (M >= 8192).
+
+    Returns (kernelName1, kernelName2, block_m) or None to keep AITER's tuned
+    dispatch. Only the exact served shape with pre-quantized MXFP4 activations
+    takes this path.
+    """
+    from aiter import ActivationType, QuantType
+
+    E, H, inter, K = _KIMI_A4W4_SHAPE
+    if (
+        has_shared_expert
+        or expert_mask is not None
+        or num_local_tokens is not None
+        or bias1 is not None
+        or bias2 is not None
+        or a2_scale is not None
+        or a1_scale is None
+        or q_dtype_a is not None
+        or doweight_stage1
+        or hidden_pad
+        or intermediate_pad
+        or gate_mode not in ("", "separated")
+        or activation != getattr(ActivationType, "Situv2", None)
+        or quant_type != QuantType.per_1x32
+        or hidden_states.dtype != torch.float4_e2m1fn_x2
+        or hidden_states.dim() != 2
+        or hidden_states.shape[1] != H // 2
+        or topk_ids.dim() != 2
+        or topk_ids.shape[1] != K
+        or tuple(w1.shape) != (E, 2 * inter, H // 2)
+        or tuple(w2.shape[:2]) != (E, H)
+        or tuple(a1_scale.shape) != (hidden_states.shape[0], H // 32)
+        or a1_scale.element_size() != 1
+        or not a1_scale.is_contiguous()
+        or not (getattr(w1, "is_shuffled", False) and getattr(w2, "is_shuffled", False))
+        or getattr(w1, "gate_up_interleave", False)
+    ):
+        return None
+    M = hidden_states.shape[0]
+    if M < 8192 or M > 16384:
+        return None
+    # Same kernels as AITER's kimik3_a4w4_tuned_fmoe.csv rows for the 8192 and
+    # 16384 token buckets. Measured alternatives (all on MI355X, this shape) were
+    # neutral or slower: atomic GEMM2 epilogue +10-20%, NT variants +6-10%,
+    # BM128 GEMM1 + scatter/reduce GEMM2, GEMM1 BN128 or xcd 1/4/8.
+    kn1 = "flydsl_mxmoe_g1_a4w4_64x256x256_situv2_xcd2"
+    kn2 = (
+        "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x128_reduce_sbm64_sp1601"
+        if M <= 8192
+        else "flydsl_moe2_layout_afp4_wfp4_bf16_t64x256x128_reduce_sbm64_sp2401"
+    )
+    return kn1, kn2, 64
+
+
+@functools.cache
+def _kimi_a4w4_metadata(make_metadata, kn1, kn2, gate_mode, bm):
+    return make_metadata(kn1, kn2, gate_mode, 0, block_m=bm)
+
+
+@functools.cache
+def _compile_mxfp4_scale_sort(scale_cols: int):
+    """FlyDSL gather of row-major e8m0 activation scales into GEMM1's sorted,
+    32-row-swizzled layout (byte-exact with aiter::mxfp4_moe_sort_kernel).
+
+    Layout of one 32-row tile (scale_cols bytes per row, scale_cols % 8 == 0):
+    the dword at byte offset y*256 + c*64 + r*4 packs
+    {S[r][8y+c], S[r+16][8y+c], S[r][8y+c+4], S[r+16][8y+c+4]}.
+    One thread owns (row pair r/r+16, 8-column group y): two 8-byte loads,
+    four coalesced dword stores. Rows past num_valid_ids or with an
+    out-of-range token store 0; tiles past num_valid_ids are not touched.
+    AITER's kernel falls back to per-byte scatter stores for large sorted
+    buffers (M >= ~10k tokens at this width), which this kernel never does.
+    """
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl.expr import gpu, ptrtoint
+    from flydsl.expr.typing import T
+
+    assert scale_cols % 8 == 0
+    ngroups = scale_cols // 8
+    dw_per_row = scale_cols // 4
+    nthreads = 16 * ngroups
+    block = (nthreads + 63) // 64 * 64
+    tile_dw = 32 * dw_per_row
+
+    def _i32_ptr(p):
+        pt = fx.PointerType.get(
+            T.i32, address_space=fx.AddressSpace.Global, alignment=4
+        )
+        return fx.inttoptr(pt, fx.Int64(ptrtoint(p)))
+
+    @flyc.kernel(
+        name=f"kimi_mxfp4_scale_sort_c{scale_cols}", known_block_size=[block, 1, 1]
+    )
+    def scale_sort_kernel(
+        OUT: fx.Pointer,
+        SCALE: fx.Pointer,
+        SORTED_IDS: fx.Pointer,
+        NUM_VALID: fx.Pointer,
+        i32_tokens: fx.Int32,
+        i32_sorted_len: fx.Int32,
+    ):
+        tile = fx.Int32(gpu.block_id("x"))
+        tid = fx.Int32(gpu.thread_id("x"))
+        out_p = _i32_ptr(OUT)
+        sc_p = _i32_ptr(SCALE)
+        sid_p = _i32_ptr(SORTED_IDS)
+        nv_p = _i32_ptr(NUM_VALID)
+        nvalid = nv_p[fx.Int32(0)]
+        if (tid < fx.Int32(nthreads)) & (tile * fx.Int32(32) < nvalid):
+            r = tid % fx.Int32(16)
+            y = tid // fx.Int32(16)
+            last = i32_sorted_len - fx.Int32(1)
+            words = []
+            for half in (0, 16):
+                row = tile * fx.Int32(32) + r + fx.Int32(half)
+                info = sid_p[(row < i32_sorted_len).select(row, last)]
+                tok = info & fx.Int32(0xFFFFFF)
+                valid = (row < nvalid) & (tok < i32_tokens)
+                base = valid.select(tok, fx.Int32(0)) * fx.Int32(
+                    dw_per_row
+                ) + y * fx.Int32(2)
+                lo = sc_p[base]
+                hi = sc_p[base + fx.Int32(1)]
+                words.append(valid.select(lo, fx.Int32(0)))
+                words.append(valid.select(hi, fx.Int32(0)))
+            a_lo, a_hi, b_lo, b_hi = words
+            obase = tile * fx.Int32(tile_dw) + y * fx.Int32(64) + r
+            mask = fx.Int32(0xFF)
+            for c in range(4):
+                sh = fx.Int32(8 * c)
+                packed = (
+                    ((a_lo >> sh) & mask)
+                    | (((b_lo >> sh) & mask) << fx.Int32(8))
+                    | (((a_hi >> sh) & mask) << fx.Int32(16))
+                    | (((b_hi >> sh) & mask) << fx.Int32(24))
+                )
+                out_p[obase + fx.Int32(16 * c)] = packed
+
+    @flyc.jit
+    def launch(
+        OUT: fx.Pointer,
+        SCALE: fx.Pointer,
+        SORTED_IDS: fx.Pointer,
+        NUM_VALID: fx.Pointer,
+        i32_tokens: fx.Int32,
+        i32_sorted_len: fx.Int32,
+        i32_tiles: fx.Int32,
+        stream: fx.Stream,
+    ):
+        scale_sort_kernel(
+            OUT, SCALE, SORTED_IDS, NUM_VALID, i32_tokens, i32_sorted_len
+        ).launch(grid=(fx.Int64(i32_tiles), 1, 1), block=(block, 1, 1), stream=stream)
+
+    return launch
+
+
+def _kimi_mxfp4_moe_sort_fwd(scale, sorted_ids, num_valid_ids, token_num, cols):
+    """Drop-in for aiter.ops.quant.mxfp4_moe_sort_fwd (pre-quantized e8m0
+    scales, one row per token) backed by the coalesced FlyDSL gather."""
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, ptr_arg
+
+    scale_cols = (cols + 31) // 32
+    scale_pad = (scale_cols + 7) // 8 * 8
+    assert scale_pad == scale_cols and scale.shape == (token_num, scale_cols)
+    sorted_len = sorted_ids.shape[0]
+    rows = (sorted_len + 31) // 32 * 32
+    out_scale = torch.empty((rows, scale_pad), dtype=scale.dtype, device=scale.device)
+    exe = _compile_mxfp4_scale_sort(scale_cols)
+    _run_compiled(
+        exe,
+        ptr_arg(out_scale.view(torch.uint8)),
+        ptr_arg(scale.view(torch.uint8)),
+        ptr_arg(sorted_ids),
+        ptr_arg(num_valid_ids),
+        token_num,
+        sorted_len,
+        rows // 32,
+        torch.cuda.current_stream(),
+    )
+    return out_scale
+
+
+def _kimi_stage2_fp8_on() -> bool:
+    return True
+
+
+# fp8 route-out top-k reduction (stage2 'reduce' epilogue) for the Kimi shape:
+# per token, 16 route rows of [3584 e4m3 | 112 e8m0 | pad] bytes, 3712 B pitch.
+_KIMI_RED_N, _KIMI_RED_TOPK, _KIMI_RED_ROW = 3584, 16, 3712
+_KIMI_RED_V = 16  # fp8 values per lane (one 128-bit load per route)
+_KIMI_RED_BLOCK = 256  # 224 active lanes cover one 3584-wide token
+# gfx950 cache policy bits: NT (2) on the read-once route slots and on the
+# output store. Measured on MI355X (synthetic slots, HIP events): stock 101 /
+# 197 us at M=8192 / 16128; this kernel 94 / 170 us without changing a bit of
+# the output (default-policy loads: 100 / 191 us; NT on the e8m0 scale bytes or
+# SC1 on the store are slower).
+_KIMI_RED_LOAD_CPOL = 2
+_KIMI_RED_STORE_CPOL = 2
+
+
+@functools.cache
+def _compile_kimi_fp8_reduce():
+    """Y[t, :] = bf16(sum_k e4m3(X[t,k,:]) * (e8m0(X[t,k,blk]) * w[t,k])).
+
+    Bit-identical to AITER's moe_reduction fp8 kernel with use_weight: the
+    e8m0 scale is a power of two and e4m3 values have 4 significant bits, so
+    (x*s)*w == x*(s*w) exactly; k order and the acc + v form are unchanged.
+    One token per block; each lane does 16 consecutive columns with a 128-bit
+    load per route (uniform soffset = k*3712) and two 128-bit stores.
+    """
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels import buffer_ops as bo
+    from flydsl.expr import gpu, ptrtoint, range_constexpr
+    from flydsl.expr.typing import T
+
+    N, TOPK, ROW = _KIMI_RED_N, _KIMI_RED_TOPK, _KIMI_RED_ROW
+    V, block = _KIMI_RED_V, _KIMI_RED_BLOCK
+    lanes = N // V
+    tok_bytes = TOPK * ROW
+    lcp, scp = _KIMI_RED_LOAD_CPOL, _KIMI_RED_STORE_CPOL
+
+    @flyc.kernel(
+        name=f"kimi_fp8_reduce_t{TOPK}_n{N}_r{ROW}_v{V}_b{block}_c{lcp}_{scp}",
+        known_block_size=[block, 1, 1],
+    )
+    def kimi_fp8_reduce_kernel(X: fx.Pointer, Y: fx.Pointer, W: fx.Pointer):
+        tok64 = fx.Int64(gpu.block_id("x"))
+        tid = fx.Int32(gpu.thread_id("x"))
+        xrs = bo.create_buffer_resource_from_addr(
+            fx.Int64(ptrtoint(X)) + tok64 * fx.Int64(tok_bytes),
+            num_records_bytes=tok_bytes,
+        )
+        yrs = bo.create_buffer_resource_from_addr(
+            fx.Int64(ptrtoint(Y)) + tok64 * fx.Int64(N * 2),
+            num_records_bytes=N * 2,
+        )
+        wrs = bo.create_buffer_resource_from_addr(
+            fx.Int64(ptrtoint(W)) + tok64 * fx.Int64(TOPK * 4),
+            num_records_bytes=TOPK * 4,
+        )
+        if tid < fx.Int32(lanes):
+            data = [
+                bo.buffer_load(
+                    xrs,
+                    tid * fx.Int32(V // 4),
+                    vec_width=V // 4,
+                    dtype=T.i32,
+                    cache_modifier=lcp,
+                    soffset_bytes=fx.Int32(k * ROW),
+                )
+                for k in range_constexpr(TOPK)
+            ]
+            sbyte = fx.Int32(N) + tid // fx.Int32(32 // V)
+            scales = []
+            for k in range_constexpr(TOPK):
+                b = bo.buffer_load(
+                    xrs,
+                    sbyte,
+                    vec_width=1,
+                    dtype=T.i8,
+                    soffset_bytes=fx.Int32(k * ROW),
+                )
+                scales.append((fx.Uint32(fx.Uint8(b)) << 23).bitcast(fx.Float32))
+            wts = []
+            for j in range_constexpr(TOPK // 4):
+                w4 = fx.Vector(
+                    bo.buffer_load(wrs, fx.Int32(4 * j), vec_width=4, dtype=T.f32)
+                )
+                for i in range_constexpr(4):
+                    wts.append(w4[i])
+            acc = [None] * V
+            for k in range_constexpr(TOPK):
+                words = fx.Vector(data[k])
+                f = scales[k] * wts[k]
+                for d in range_constexpr(V // 4):
+                    for hi in range_constexpr(2):
+                        pair = fx.Vector(
+                            fx.rocdl.cvt_pk_f32_fp8(T.f32x2, words[d], bool(hi))
+                        )
+                        for e in range_constexpr(2):
+                            i = 4 * d + 2 * hi + e
+                            p = pair[e] * f
+                            acc[i] = p if k == 0 else acc[i] + p
+            ob = (
+                fx.Vector.from_elements(acc, fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)
+            )
+            for s in range_constexpr(V // 8):
+                part = fx.Vector.from_elements(
+                    [ob[4 * s + i] for i in range_constexpr(4)], fx.Int32
+                )
+                bo.buffer_store(
+                    part,
+                    yrs,
+                    tid * fx.Int32(V // 2) + fx.Int32(4 * s),
+                    cache_modifier=scp,
+                )
+
+    @flyc.jit
+    def launch(
+        X: fx.Pointer, Y: fx.Pointer, W: fx.Pointer, i32_m: fx.Int32, stream: fx.Stream
+    ):
+        kimi_fp8_reduce_kernel(X, Y, W).launch(
+            grid=(fx.Int64(i32_m), 1, 1), block=(block, 1, 1), stream=stream
+        )
+
+    return launch
+
+
+_KIMI_STOCK_REDUCE: list = []  # AITER's _run_moe_reduction, captured at rebind
+
+
+def _kimi_fp8_reduce(
+    target,
+    out,
+    token_num,
+    topk,
+    model_dim,
+    expert_mask=None,
+    topk_ids=None,
+    stream=None,
+    is_fp8=False,
+    topk_weights=None,
+    fp8_scale_blk=None,
+    fp8_pitch_align=None,
+):
+    """Drop-in for aiter.ops.flydsl.moe_kernels._run_moe_reduction; takes the
+    Kimi fp8 route-out shape, forwards everything else to AITER's."""
+    N, TOPK, ROW = _KIMI_RED_N, _KIMI_RED_TOPK, _KIMI_RED_ROW
+    if not (
+        is_fp8
+        and model_dim == N
+        and topk == TOPK
+        and fp8_scale_blk == 32
+        and fp8_pitch_align == 64
+        and expert_mask is None
+        and topk_weights is not None
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and tuple(out.shape) == (token_num, N)
+        and target.dtype == torch.uint8
+        and target.is_contiguous()
+        and target.numel() >= token_num * TOPK * ROW
+        and token_num > 0
+    ):
+        return _KIMI_STOCK_REDUCE[0](
+            target,
+            out,
+            token_num,
+            topk,
+            model_dim,
+            expert_mask=expert_mask,
+            topk_ids=topk_ids,
+            stream=stream,
+            is_fp8=is_fp8,
+            topk_weights=topk_weights,
+            fp8_scale_blk=fp8_scale_blk,
+            fp8_pitch_align=fp8_pitch_align,
+        )
+    from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled, ptr_arg
+
+    tw = topk_weights.to(torch.float32).contiguous()
+    assert tw.numel() == token_num * TOPK
+    _run_compiled(
+        _compile_kimi_fp8_reduce(),
+        ptr_arg(target),
+        ptr_arg(out),
+        ptr_arg(tw),
+        token_num,
+        torch.cuda.current_stream() if stream is None else stream,
+    )
+
+
 def _rocm_aiter_fused_moe_impl(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -397,6 +796,92 @@ def _rocm_aiter_fused_moe_impl(
         # is checked at config time, so this is only reached on an AITER
         # build new enough to accept it.
         extra_kwargs["quant_dtype_a"] = q_dtype_a
+
+    kimi_cfg = _kimi_a4w4_prefill_kernels(
+        hidden_states,
+        w1,
+        w2,
+        topk_ids,
+        expert_mask,
+        activation,
+        quant_type,
+        doweight_stage1,
+        a1_scale,
+        a2_scale,
+        num_local_tokens,
+        hidden_pad,
+        intermediate_pad,
+        bias1,
+        bias2,
+        has_shared_expert,
+        q_dtype_a,
+        gate_mode,
+    )
+    if kimi_cfg is not None:
+        from aiter.fused_moe import _fused_moe_impl, _make_mxfp4_metadata
+        from aiter.ops.flydsl.moe_common import GateMode
+
+        kn1, kn2, bm = kimi_cfg
+        gm = GateMode(gate_mode) if gate_mode else GateMode.SEPARATED
+        import aiter.fused_moe as _aiter_fused_moe
+
+        metadata = _kimi_a4w4_metadata(_make_mxfp4_metadata, kn1, kn2, gm, bm)
+        # fused_moe_2stages resolves mxfp4_moe_sort_fwd from its module globals
+        # and has no parameter to replace it, so swap in the coalesced FlyDSL
+        # scale gather for this call only (restored before returning).
+        stock_sort = _aiter_fused_moe.mxfp4_moe_sort_fwd
+        # GEMM2 'reduce' writes 16 per-route slots per token that the reduction
+        # streams back from HBM. AITER's fp8 route-output path (e4m3 + 1-byte
+        # e8m0 scale per 32 elements, router weight applied in the reduction)
+        # halves that traffic; it is only selectable through a module-level
+        # predicate that both fused_moe_2stages and the stage2 wrapper consult
+        # at call time, so enable it for this call only.
+        stock_fp8 = _aiter_fused_moe._flydsl_stage2_fp8_enabled
+        _aiter_fused_moe.mxfp4_moe_sort_fwd = _kimi_mxfp4_moe_sort_fwd
+        _aiter_fused_moe._flydsl_stage2_fp8_enabled = _kimi_stage2_fp8_on
+        # The stage2 reduce epilogue imports _run_moe_reduction from its module
+        # at call time; swap in the 128-bit / NT-cache fp8 reduction for this
+        # call only (bit-identical output, forwards any other shape to AITER).
+        import aiter.ops.flydsl.moe_kernels as _aiter_moe_kernels
+
+        stock_reduce = _aiter_moe_kernels._run_moe_reduction
+        if stock_reduce is not _kimi_fp8_reduce:
+            if not _KIMI_STOCK_REDUCE:
+                _KIMI_STOCK_REDUCE.append(stock_reduce)
+            _aiter_moe_kernels._run_moe_reduction = _kimi_fp8_reduce
+        try:
+            return _fused_moe_impl(
+                hidden_states=hidden_states,
+                w1=w1,
+                w2=w2,
+                topk_weight=topk_weight,
+                topk_ids=topk_ids,
+                expert_mask=expert_mask,
+                activation=activation.value,
+                quant_type=quant_type.value,
+                doweight_stage1=doweight_stage1,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                a1_scale=a1_scale,
+                a2_scale=a2_scale,
+                block_size_M=-1,
+                num_local_tokens=num_local_tokens,
+                moe_sorting_dispatch_policy=moe_sorting_dispatch_policy,
+                dtype=output_dtype,
+                hidden_pad=hidden_pad,
+                intermediate_pad=intermediate_pad,
+                bias1=bias1,
+                bias2=bias2,
+                swiglu_limit=swiglu_limit,
+                beta=beta,
+                linear_beta=linear_beta,
+                gate_mode=gm.value,
+                _metadata_transform=lambda _md: metadata,
+            )
+        finally:
+            _aiter_fused_moe.mxfp4_moe_sort_fwd = stock_sort
+            _aiter_fused_moe._flydsl_stage2_fp8_enabled = stock_fp8
+            _aiter_moe_kernels._run_moe_reduction = stock_reduce
 
     return fused_moe(
         hidden_states,
