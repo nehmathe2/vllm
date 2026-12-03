@@ -227,6 +227,66 @@ def _o_proj_rs(sp: _SPState, o_proj, rows: int, result: list):
     return forward
 
 
+# (M, N, K) of one chunk GEMM -> hipBLASLt solution index that beat the
+# default heuristic (torch.mm) in an offline per-M sweep (gfx950, 256 CUs,
+# bf16 x bf16 -> bf16, A row-major [M, K], B = W^T with W [N, K]).
+# Shapes not listed keep torch.mm.
+_INPROJ_HIPB_SOL: dict[tuple[int, int, int], int] = {
+    (2048, 6288, 7168): 18306,
+    (2560, 6288, 7168): 21614,
+    (3072, 6288, 7168): 18052,
+    (3584, 6288, 7168): 21767,
+    (4736, 6288, 7168): 18388,
+    (5376, 6288, 7168): 19319,
+    (7936, 6288, 7168): 19302,
+}
+_hipb: dict = {"ok": None, "mm": None}  # lazily initialised, never under capture
+_hipb_checked: set = set()
+_hipb_bad: set = set()
+
+
+def _inproj_sol(m: int, n: int, k: int) -> int | None:
+    key = (m, n, k)
+    sol = _INPROJ_HIPB_SOL.get(key)
+    if sol is None or key in _hipb_bad:
+        return None
+    if _hipb["ok"] is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        try:
+            from aiter import hipb_create_extension, hipb_mm
+            from aiter.jit.utils.chip_info import get_cu_num, get_gfx
+
+            ok = get_gfx() == "gfx950" and get_cu_num() == 256
+            if ok:
+                hipb_create_extension()
+            _hipb.update(ok=ok, mm=hipb_mm)
+        except Exception:
+            _hipb["ok"] = False
+    return sol if _hipb["ok"] else None
+
+
+def _inproj_mm(a: torch.Tensor, w_t: torch.Tensor, o: torch.Tensor) -> None:
+    """Write a @ w_t into o, through a tuned hipBLASLt solution when one is known."""
+    key = (a.shape[0], o.shape[1], a.shape[1])
+    sol = _inproj_sol(*key)
+    if sol is None:
+        torch.mm(a, w_t, out=o)
+        return
+    if key in _hipb_checked:
+        _hipb["mm"](a, w_t, sol, out=o)
+        return
+    if torch.cuda.is_current_stream_capturing():
+        torch.mm(a, w_t, out=o)
+        return
+    try:
+        _hipb["mm"](a, w_t, sol, out=o)
+        _hipb_checked.add(key)
+    except Exception:
+        _hipb_bad.add(key)
+        torch.mm(a, w_t, out=o)
+
+
 def _pipelined_input_proj(linear, evs, rows: int):
     """Forward of the attention's first projection, consuming its all-gathered
     input chunk by chunk as the chunks land (unquantized weights only)."""
@@ -236,10 +296,12 @@ def _pipelined_input_proj(linear, evs, rows: int):
         out = torch.empty(T, linear.weight.shape[0], dtype=x.dtype, device=x.device)
         main = torch.cuda.current_stream()
         C = rows // _CHUNKS
+        w_t = linear.weight.t()
         for j, ev in enumerate(evs):
             main.wait_event(ev)
             r = slice(min(j * C, T), min((j + 1) * C, T))
-            torch.mm(x[r], linear.weight.t(), out=out[r])
+            if r.stop > r.start:
+                _inproj_mm(x[r], w_t, out[r])
         return (out, None) if linear.return_bias else out
 
     return forward
